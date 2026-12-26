@@ -1,0 +1,144 @@
+name: Render Gemini 4 Neon Keynote (20 Shards)
+
+on:
+  workflow_dispatch:
+    inputs:
+      composition_id:
+        description: 'Remotion composition ID'
+        required: true
+        default: 'Gemini4NeonKeynote'
+      release_tag:
+        description: 'GitHub Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      total_frames: ${{ steps.meta.outputs.total_frames }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Synthesize studio audio, sidechain ducking, 2-pass -14 LUFS master & ffprobe sync
+        run: |
+          node scripts/generate-audio.mjs
+          echo "=== Loudness verification (ebur128) ==="
+          ffmpeg -i public/audio/master_14lufs.m4a -af ebur128=peak=true -f null - 2>&1 | tail -n 12
+      - name: TypeScript check
+        run: npx tsc --noEmit
+      - name: Bundle Remotion project once
+        run: npx remotion bundle src/index.ts --out-dir build-bundle
+      - name: Read total durationInFrames
+        id: meta
+        run: |
+          TOTAL=$(node -e "console.log(require('./src/timing.json').totalFrames)")
+          echo "total_frames=${TOTAL}" >> "$GITHUB_OUTPUT"
+          echo "Total frames: ${TOTAL}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remotion-bundle
+          path: build-bundle
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: master-audio
+          path: public/audio/master_14lufs.m4a
+          retention-days: 1
+
+  render:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - uses: actions/download-artifact@v4
+        with:
+          name: remotion-bundle
+          path: build-bundle
+      - name: Render shard ${{ matrix.shard }}/20
+        run: |
+          TOTAL=${{ needs.prepare.outputs.total_frames }}
+          SHARDS=20
+          SHARD=${{ matrix.shard }}
+          START=$(( (TOTAL * SHARD) / SHARDS ))
+          END=$(( ((TOTAL * (SHARD + 1)) / SHARDS) - 1 ))
+          echo "Rendering frames ${START}-${END} of ${TOTAL}"
+          if [ "$START" -le "$END" ]; then
+            PADDED=$(printf "%02d" "$SHARD")
+            npx remotion render build-bundle "${{ inputs.composition_id }}" "shard_${PADDED}.mp4" \
+              --frames="${START}-${END}" \
+              --muted \
+              --concurrency=100% \
+              --codec=h264 \
+              --crf=17
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard_*.mp4
+          retention-days: 1
+
+  assemble-and-release:
+    needs: [prepare, render]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shards
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: master-audio
+          path: audio
+      - name: Verify shards, lossless FFmpeg concat, mux -14 LUFS audio & extract 4x4 QA contact sheet
+        run: |
+          COUNT=$(ls -1 shards/shard_*.mp4 | wc -l)
+          echo "Downloaded ${COUNT} shards"
+          test "${COUNT}" -eq 20
+          ls -1 shards/shard_*.mp4 | sort | sed "s|^|file '|;s|$|'|" > concat.txt
+          ffmpeg -y -f concat -safe 0 -i concat.txt -c:v copy merged_video.mp4
+          ffmpeg -y -i merged_video.mp4 -i audio/master_14lufs.m4a -c:v copy -c:a copy -shortest final.mp4
+          echo "=== Final video streams ==="
+          ffprobe -v error -show_format -show_streams final.mp4 | grep -E "codec_name|width|height|r_frame_rate|duration|bit_rate"
+          DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 final.mp4)
+          ffmpeg -y -i final.mp4 -vf "fps=16/${DUR},scale=480:-1,tile=4x4" -frames:v 1 qa_contact_sheet.png
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: "Gemini 4 Neon Keynote (${{ inputs.release_tag }})"
+          body: |
+            Studio-grade 1920x1080 @ 60fps Remotion motion graphics keynote for **Gemini 4 Neon**.
+            - Rendered via 20 parallel CI shards + lossless FFmpeg concat (`-c:v copy -c:a copy`)
+            - Mastered audio: `-14 LUFS / -1 dBTP` with sidechain BGM ducking
+            - Includes `qa_contact_sheet.png` (4x4 Visual QA sheet across all 8 scenes)
+          files: |
+            final.mp4
+            qa_contact_sheet.png
+      - name: Delete all temporary Actions artifacts (current + leftover)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${{ github.repository }}/actions/artifacts" --jq '.artifacts[].id' | while read -r id; do
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${id}" || true
+          done
