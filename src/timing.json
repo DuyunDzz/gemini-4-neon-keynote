@@ -1,0 +1,16 @@
+{
+  "fps": 60,
+  "transitionFrames": 18,
+  "scenes": {
+    "scene1_reveal": 360,
+    "scene2_context": 420,
+    "scene3_deepthink": 420,
+    "scene4_nanobanana": 420,
+    "scene5_omnilyria": 480,
+    "scene6_live": 420,
+    "scene7_ecosystem": 420,
+    "scene8_finale": 420
+  },
+  "totalFrames": 3234,
+  "audioMeasuredSec": 53.9
+}
